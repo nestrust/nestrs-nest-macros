@@ -79,15 +79,30 @@ fn factory_expression(value: &str, count: usize, module_options: bool) -> ParseR
         if arc.ident != "Arc" { return Ok(raw()); }
         let syn::PathArguments::AngleBracketed(params) = &arc.arguments else { return Ok(raw()) };
         let Some(syn::GenericArgument::Type(ty)) = params.args.first() else { return Ok(raw()) };
-        let ty = ty.to_token_stream();
-        if optional {
-            arguments.push(format!(r#"args.next().flatten().map(|arg| arg.downcast::<{ty}>()
-                .map_err(|_| "invalid factory dependency {index}".to_owned())).transpose()?"#));
-            continue;
+        // A trait object is stored as an Arc inside the type-erased provider
+        // instance, exactly as for #[Inject] constructor arguments.
+        let mut inner = ty;
+        loop {
+            inner = match inner {
+                syn::Type::Group(t) => &t.elem,
+                syn::Type::Paren(t) => &t.elem,
+                _ => break,
+            };
         }
-        arguments.push(format!(r#"args.next().flatten()
-            .ok_or_else(|| "missing factory dependency {index}".to_owned())?
-            .downcast::<{ty}>().map_err(|_| "invalid factory dependency {index}".to_owned())?"#));
+        let cast = if matches!(inner, syn::Type::TraitObject(_)) {
+            format!("arg.downcast::<::std::sync::Arc<{}>>().map(|value| (*value).clone())", ty.to_token_stream())
+        } else {
+            format!("arg.downcast::<{}>()", ty.to_token_stream())
+        };
+        let resolve = format!(r#"{cast}.map_err(|_| "invalid factory dependency {index}".to_owned())"#);
+        if optional {
+            arguments.push(format!("args.next().flatten().map(|arg| {resolve}).transpose()?"));
+        } else {
+            arguments.push(format!(r#"{{
+                let arg = args.next().flatten().ok_or_else(|| "missing factory dependency {index}".to_owned())?;
+                {resolve}?
+            }}"#));
+        }
     }
     if count != arguments.len() {
         return Err("useFactory parameter count must match inject".into());
@@ -374,4 +389,23 @@ pub fn expand(args: TokenStream, input: TokenStream) -> ParseResult<TokenStream>
         exports = exports.join(",")
     );
     append(input, generated)
+}
+
+#[cfg(test)]
+mod factory_tests {
+    use super::factory_expression;
+
+    #[test]
+    fn typed_factories_share_trait_objects_and_keep_concrete_dependencies() {
+        let signature = "|port: Arc<dyn Store>, maybe: Option<Arc<dyn Store>>, db: Arc<Pool>| async move { (port, maybe, db) }";
+        for options in [false, true] {
+            let generated = factory_expression(signature, 3, options).unwrap();
+            syn::parse_str::<syn::Expr>(&generated).unwrap();
+            let compact = generated.replace(' ', "");
+            assert_eq!(compact.matches("downcast::<::std::sync::Arc<dynStore>>").count(), 2);
+            assert!(compact.contains("downcast::<Pool>"));
+            assert!(compact.contains(".transpose()?"));
+            assert!(compact.contains("(*value).clone()"));
+        }
+    }
 }

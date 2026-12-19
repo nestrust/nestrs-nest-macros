@@ -126,3 +126,10 @@ A single path starting with an uppercase final identifier is a class.
 Lowercase callbacks and expressions retain normal `apply` semantics.
 The attribute supplies Core's unused ModuleRef parameter. Use the original
 three-argument method without the attribute when using ModuleRef explicitly.
+
+### Trait object factory dependencies
+
+A provider bound to a named token can return an `Arc<dyn Store>`. A typed
+`useFactory` can inject that shared port directly, including in asynchronous
+module options. Use `Optional(STORE)` with `Option<Arc<dyn Store>>` for an
+optional binding. A present provider with the wrong type still fails resolution.
