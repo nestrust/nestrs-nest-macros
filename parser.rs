@@ -206,7 +206,7 @@ fn decorator_name(name: &str) -> &str {
         "UsePipes" => "use_pipes",
         "UseInterceptors" => "use_interceptors",
         "UseFilters" => "use_filters",
-        "SetMetadata" | "Roles" | "ReadPermission" | "WritePermission"
+        "SerializeOptions" | "SetMetadata" | "Roles" | "ReadPermission" | "WritePermission"
         | "ModifyPermission" | "DeletePermission" => "set_metadata",
         "Redirect" => "redirect",
         "Render" => "render",
@@ -328,6 +328,8 @@ pub fn attributes(t: &[TokenTree]) -> ParseResult<(Vec<Attribute>, usize)> {
                 | "host"
                 | "custom"
         );
+        let serializer = name == "set_metadata" && meta.path().segments.last()
+            .is_some_and(|segment| segment.ident == "SerializeOptions");
         let custom_metadata = meta.path().get_ident().filter(|id|
             matches!(id.to_string().as_str(), "Roles" | "ReadPermission" | "WritePermission"
                 | "ModifyPermission" | "DeletePermission")).cloned();
@@ -345,6 +347,9 @@ pub fn attributes(t: &[TokenTree]) -> ParseResult<(Vec<Attribute>, usize)> {
             }
             _ => vec![],
         };
+        if serializer {
+            args = serialize_options(&args)?;
+        }
         if let Some(function) = custom_metadata {
             // These are application functions returning NativeMetadataEntry.
             // Missing permissions must be a compile error, never a no-op.
@@ -841,6 +846,33 @@ pub fn class_metadata(opts: &mut BTreeMap<String, Tokens>) -> ParseResult<Vec<St
     }
     Ok(output)
 }
+fn serialize_options(args: &[TokenTree]) -> ParseResult<Tokens> {
+    let mut opts = options(stream(args), None)?;
+    let dto = opts.remove("type").ok_or("SerializeOptions requires type = Dto")?;
+    syn::parse::<syn::TypePath>(stream(&dto)).map_err(|e| e.to_string())?;
+    let dto = code(&dto);
+    let mut fields = String::new();
+    for (key, value) in opts {
+        if !matches!(key.as_str(), "excludeExtraneousValues" | "excludePrefixes" | "groups" | "version" | "strategy") {
+            return Err(format!("unknown SerializeOptions field: {key}"));
+        }
+        syn::parse::<syn::Expr>(stream(&value)).map_err(|e| e.to_string())?;
+        fields.push_str(&format!("{key}: {},", code(&value)));
+    }
+    let entry = format!(r#"
+        ::nest_common::CLASS_SERIALIZER_OPTIONS, {{
+            static REGISTER: ::std::sync::Once = ::std::sync::Once::new();
+            REGISTER.call_once(<{dto}>::register_transformer_metadata);
+            ::nest_common::SerializeOptions(::nest_common::ClassSerializerContextOptions {{
+                r#type: Some(::std::any::type_name::<{dto}>().to_owned()),
+                {fields}
+                ..::std::default::Default::default()
+            }})
+        }}
+    "#);
+    Ok(tokens(entry.parse::<TokenStream>().map_err(|e| e.to_string())?))
+}
+
 pub fn metadata_entry(args: &[TokenTree], method: Option<&str>) -> ParseResult<String> {
     let args = split(args);
     if let [entry] = args.as_slice() {
@@ -881,4 +913,13 @@ pub fn non_route_attribute(a: &Attribute) -> bool {
         || a.name == "inject_property"
         || a.name == "set_metadata"
         || HOOK_ATTRS.contains(&a.name.as_str())
+}
+
+#[cfg(test)]
+mod serializer_tests {
+    #[test]
+    fn recognizes_serializer_metadata() {
+        let path: syn::Path = syn::parse_str("SerializeOptions").unwrap();
+        assert_eq!(super::attribute_name(&path), "set_metadata");
+    }
 }
